@@ -10,9 +10,9 @@ module BountyTargets
     def scan
       return @scan_results if instance_variable_defined?(:@scan_results)
 
-      @scan_results = directory_index.sort.map do |program_link|
+      @scan_results = directory_index.sort.map do |program_link, category|
         retryable do
-          parse_program(program_link)
+          parse_program(program_link, category)
         end
       end.compact
     end
@@ -32,32 +32,36 @@ module BountyTargets
     def directory_index
       program_links = []
 
-      page = 1
-      ::Kernel.loop do
-        uri = URI("https://bugcrowd.com/engagements.json?category=bug_bounty&sort_by=promoted&sort_direction=desc&page=#{page}")
-        response = JSON.parse(SsrfFilter.get(uri).body)
+      %w[bug_bounty vdp].each do |category|
+        page = 1
+        ::Kernel.loop do
+          uri = URI("https://bugcrowd.com/engagements.json?category=#{category}&sort_by=promoted&sort_direction=desc&page=#{page}")
+          response = JSON.parse(SsrfFilter.get(uri).body)
 
-        programs = response['engagements'].map do |program|
-          "https://bugcrowd.com#{program['briefUrl']}"
+          programs = response['engagements'].map do |program|
+            ["https://bugcrowd.com#{program['briefUrl']}", category]
+          end
+          break if programs.empty?
+
+          program_links.concat(programs)
+          page += 1
         end
-        break if programs.empty?
-
-        program_links.concat(programs)
-        page += 1
       end
 
       program_links
     end
 
-    def parse_program(program_link)
+    def parse_program(program_link, category)
       uri = URI(program_link)
       response = ::SsrfFilter.get(uri)
       return if response.code == '403'
 
       document = ::Nokogiri::HTML(response.body)
+      brief_div = document.css('div[data-react-class="ResearcherEngagementBrief"]')
+      # Some VDPs have moved off Bugcrowd and redirect to a /migrated page with no brief
+      return if brief_div.empty?
 
-      brief_url = ::JSON.parse(document.css('div[data-react-class="ResearcherEngagementBrief"]')
-        .attr('data-api-endpoints').value)['engagementBriefApi']['getBriefVersionDocument']
+      brief_url = ::JSON.parse(brief_div.attr('data-api-endpoints').value)['engagementBriefApi']['getBriefVersionDocument']
       brief = ::JSON.parse(::SsrfFilter.get(URI("https://#{uri.host}/#{brief_url}.json")).body)
       data = brief['data']['brief']
       brief_scope = brief['data']['scope']
@@ -66,6 +70,7 @@ module BountyTargets
         url: program_link,
         allows_disclosure: !brief['coordinatedDisclosure'],
         managed_by_bugcrowd: true, # Bugcrowd seems to have removed the flag for this / all programs are managed
+        offers_bounties: category == 'bug_bounty',
         safe_harbor: data.dig('safeHarborStatus', 'status'),
         max_payout: brief_scope.select do |scope|
           scope['inScope'] == true
